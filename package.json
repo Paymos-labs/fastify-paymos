@@ -1,0 +1,70 @@
+{
+  "name": "@paymos/fastify",
+  "version": "1.0.0",
+  "description": "Official Fastify 5 plugin for Paymos custodial crypto payment processing — HMAC-SHA256 API client and encapsulated raw-body webhook verification for USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks.",
+  "keywords": [
+    "fastify",
+    "fastify-plugin",
+    "paymos",
+    "crypto",
+    "payments",
+    "stablecoins",
+    "usdt",
+    "usdc",
+    "usd1",
+    "dai",
+    "xaut",
+    "webhooks",
+    "hmac"
+  ],
+  "homepage": "https://paymos.io/docs/server-sdks",
+  "bugs": {
+    "url": "https://github.com/Paymos-labs/fastify-paymos/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Paymos-labs/fastify-paymos.git"
+  },
+  "license": "MIT",
+  "author": "Paymos Labs <support@paymos.io>",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run typecheck && npm run build && npm test"
+  },
+  "dependencies": {
+    "fastify-plugin": "^5.0.1"
+  },
+  "peerDependencies": {
+    "fastify": "^5.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "fastify": "^5.2.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
