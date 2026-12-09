@@ -7,7 +7,7 @@ import {
 } from './crypto.js';
 
 export const PAYMOS_DEFAULT_BASE_URL = 'https://api.paymos.io';
-export const PAYMOS_USER_AGENT = 'paymos-fastify/1.0.0';
+export const PAYMOS_USER_AGENT = 'paymos-fastify/1.0.1';
 export const PAYMOS_DEFAULT_TIMEOUT_MS = 30_000;
 export const PAYMOS_DEFAULT_MAX_RETRIES = 2;
 export const PAYMOS_DEFAULT_BASE_DELAY_MS = 150;

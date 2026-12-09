@@ -17,7 +17,6 @@ import {
   MIN_WEBHOOK_TOLERANCE_SECONDS,
   parseWebhookPayload,
   parseWebhookSignatureHeader,
-  PaymosWebhookPayloadError,
   PaymosWebhookSignatureError,
   verifyWebhookSignature,
   type PaymosWebhookEvent,
@@ -27,6 +26,81 @@ import {
 const kPaymosWebhookDefaults = Symbol.for('@paymos/fastify.webhookDefaults');
 const DEFAULT_WEBHOOK_PATH = '/webhooks/paymos';
 const DEFAULT_WEBHOOK_BODY_LIMIT = 1_048_576; // 1 MiB
+
+const HTTP_TITLES = {
+  400: 'Bad Request',
+  401: 'Unauthorized',
+  403: 'Forbidden',
+  404: 'Not Found',
+  405: 'Method Not Allowed',
+  413: 'Payload Too Large',
+  415: 'Unsupported Media Type',
+  422: 'Unprocessable Content',
+  429: 'Too Many Requests',
+  500: 'Internal Server Error',
+  502: 'Bad Gateway',
+  503: 'Service Unavailable',
+} as const;
+
+type ProblemStatus = keyof typeof HTTP_TITLES;
+
+interface PublicWebhookProblem {
+  readonly code: string;
+  readonly detail: string;
+}
+
+const DEFAULT_SIGNATURE_PROBLEM: PublicWebhookProblem = {
+  code: 'invalid_signature',
+  detail: 'Webhook signature verification failed.',
+};
+
+function mapSignatureErrorToProblem(error: unknown): PublicWebhookProblem {
+  if (error instanceof PaymosWebhookSignatureError) {
+    switch (error.code) {
+      case 'invalid_header':
+        return {
+          code: 'invalid_header',
+          detail: 'X-Webhook-Signature header is missing or malformed.',
+        };
+      case 'timestamp_out_of_range':
+        return {
+          code: 'timestamp_out_of_range',
+          detail: 'Webhook timestamp is outside the allowed replay window.',
+        };
+      case 'missing_secret':
+      case 'invalid_options':
+      case 'invalid_body':
+      case 'signature_mismatch':
+        return DEFAULT_SIGNATURE_PROBLEM;
+      default: {
+        const _exhaustive: never = error.code;
+        void _exhaustive;
+        return DEFAULT_SIGNATURE_PROBLEM;
+      }
+    }
+  }
+  return DEFAULT_SIGNATURE_PROBLEM;
+}
+
+function sendProblem(
+  reply: FastifyReply,
+  status: ProblemStatus,
+  code: string,
+  detail: string,
+): FastifyReply {
+  return reply
+    .code(status)
+    .type('application/problem+json; charset=utf-8')
+    .header('x-content-type-options', 'nosniff')
+    .header('cache-control', 'no-store')
+    .send({
+      type: `https://paymos.io/docs/errors/codes#${code}`,
+      title: HTTP_TITLES[status],
+      status,
+      detail,
+      code,
+    });
+}
 
 interface InternalWebhookDefaults {
   webhookSecret?: string;
@@ -184,82 +258,141 @@ export const paymosWebhookPlugin: FastifyPluginAsync<PaymosWebhookPluginOptions>
     },
   );
 
+  fastify.setErrorHandler((error, request, reply) => {
+    if (reply.sent) {
+      return reply;
+    }
+
+    const statusCode =
+      error !== null && typeof error === 'object'
+        ? (error as { statusCode?: unknown }).statusCode
+        : undefined;
+
+    if (statusCode === 415) {
+      return sendProblem(
+        reply,
+        415,
+        'unsupported_media_type',
+        'Webhook requests must use Content-Type: application/json.',
+      );
+    }
+    if (statusCode === 413) {
+      return sendProblem(
+        reply,
+        413,
+        'payload_too_large',
+        'Webhook request body exceeds the maximum allowed size.',
+      );
+    }
+    if (statusCode === 400) {
+      return sendProblem(
+        reply,
+        400,
+        'invalid_payload',
+        'Webhook request body must be valid application/json.',
+      );
+    }
+    if (statusCode === 401) {
+      return sendProblem(
+        reply,
+        401,
+        DEFAULT_SIGNATURE_PROBLEM.code,
+        DEFAULT_SIGNATURE_PROBLEM.detail,
+      );
+    }
+
+    request.log.error(
+      { err: error },
+      'Paymos webhook route encountered an unhandled error.',
+    );
+    return sendProblem(
+      reply,
+      500,
+      'webhook_handler_error',
+      'Webhook handler failed.',
+    );
+  });
+
   fastify.post(
     routePath,
     {
       bodyLimit,
       onRequest: async (request, reply) => {
-        if (typeof resolvedSecret !== 'string' || resolvedSecret.trim() === '') {
-          return reply.code(401).send({
-            error: 'missing_secret',
-            message: 'Webhook signing secret is not configured.',
-          });
-        }
-
         const signatureHeader = request.headers['x-webhook-signature'];
         if (!parseWebhookSignatureHeader(signatureHeader)) {
-          return reply.code(401).send({
-            error: 'invalid_header',
-            message: 'X-Webhook-Signature header is missing or malformed.',
-          });
+          return sendProblem(
+            reply,
+            401,
+            'invalid_header',
+            'X-Webhook-Signature header is missing or malformed.',
+          );
+        }
+
+        if (typeof resolvedSecret !== 'string' || resolvedSecret.trim() === '') {
+          return sendProblem(
+            reply,
+            401,
+            DEFAULT_SIGNATURE_PROBLEM.code,
+            DEFAULT_SIGNATURE_PROBLEM.detail,
+          );
         }
       },
     },
     async (request, reply) => {
-      if (typeof resolvedSecret !== 'string' || resolvedSecret.trim() === '') {
-        return reply.code(401).send({
-          error: 'missing_secret',
-          message: 'Webhook signing secret is not configured.',
-        });
-      }
-
       const signatureHeader = request.headers['x-webhook-signature'];
       if (!parseWebhookSignatureHeader(signatureHeader)) {
-        return reply.code(401).send({
-          error: 'invalid_header',
-          message: 'X-Webhook-Signature header is missing or malformed.',
-        });
+        return sendProblem(
+          reply,
+          401,
+          'invalid_header',
+          'X-Webhook-Signature header is missing or malformed.',
+        );
+      }
+
+      if (typeof resolvedSecret !== 'string' || resolvedSecret.trim() === '') {
+        return sendProblem(
+          reply,
+          401,
+          DEFAULT_SIGNATURE_PROBLEM.code,
+          DEFAULT_SIGNATURE_PROBLEM.detail,
+        );
       }
 
       const rawBody = request.body;
       if (!Buffer.isBuffer(rawBody)) {
-        return reply.code(400).send({
-          error: 'invalid_payload',
-          message: 'Webhook request body must be sent as application/json.',
-        });
+        return sendProblem(
+          reply,
+          400,
+          'invalid_payload',
+          'Webhook request body must be sent as application/json.',
+        );
       }
 
-      const nowSeconds =
-        typeof options.nowSeconds === 'function'
-          ? options.nowSeconds()
-          : Math.floor(Date.now() / 1000);
-
       try {
+        const nowSeconds =
+          typeof options.nowSeconds === 'function'
+            ? options.nowSeconds()
+            : Math.floor(Date.now() / 1000);
+
         assertValidWebhookSignature(rawBody, signatureHeader, resolvedSecret, {
           toleranceSeconds: resolvedTolerance,
           nowSeconds,
         });
       } catch (error) {
-        const code =
-          error instanceof PaymosWebhookSignatureError
-            ? error.code
-            : 'signature_mismatch';
-        const message =
-          error instanceof PaymosWebhookSignatureError
-            ? error.message
-            : 'Webhook signature verification failed.';
-        return reply.code(401).send({ error: code, message });
+        const problem = mapSignatureErrorToProblem(error);
+        return sendProblem(reply, 401, problem.code, problem.detail);
       }
 
       let event: PaymosWebhookEvent;
       try {
         event = parseWebhookPayload(rawBody);
-      } catch (error) {
-        const message =
-          error instanceof PaymosWebhookPayloadError
-            ? error.message
-            : 'Webhook payload must be a valid JSON object.';
-        return reply.code(400).send({ error: 'invalid_payload', message });
+      } catch {
+        return sendProblem(
+          reply,
+          400,
+          'invalid_payload',
+          'Webhook payload must be a valid JSON object.',
+        );
       }
 
       let result: unknown;
@@ -273,10 +406,12 @@ export const paymosWebhookPlugin: FastifyPluginAsync<PaymosWebhookPluginOptions>
         if (reply.sent) {
           return reply;
         }
-        return reply.code(500).send({
-          error: 'webhook_handler_error',
-          message: 'Webhook handler failed.',
-        });
+        return sendProblem(
+          reply,
+          500,
+          'webhook_handler_error',
+          'Webhook handler failed.',
+        );
       }
 
       if (reply.sent || result === reply) {

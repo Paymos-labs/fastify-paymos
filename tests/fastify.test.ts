@@ -41,6 +41,45 @@ function signWebhookForTest(
     : `t=${timestamp},v1=${digest}`;
 }
 
+function expectProblemDetails(
+  res: {
+    statusCode: number;
+    headers: Record<string, string | number | string[] | undefined>;
+    body: string;
+    json: () => unknown;
+  },
+  expected: {
+    status: number;
+    title: string;
+    code: string;
+    detail: string;
+  },
+  context?: string,
+): void {
+  expect(res.statusCode, context).toBe(expected.status);
+  expect(String(res.headers['content-type'] ?? ''), context).toBe(
+    'application/problem+json; charset=utf-8',
+  );
+  expect(res.headers['x-content-type-options'], context).toBe('nosniff');
+  expect(res.headers['cache-control'], context).toBe('no-store');
+  const parsed = res.json() as Record<string, unknown>;
+  expect('error' in parsed, context).toBe(false);
+  expect(Object.keys(parsed).sort(), context).toEqual([
+    'code',
+    'detail',
+    'status',
+    'title',
+    'type',
+  ]);
+  expect(parsed, context).toEqual({
+    type: `https://paymos.io/docs/errors/codes#${expected.code}`,
+    title: expected.title,
+    status: expected.status,
+    detail: expected.detail,
+    code: expected.code,
+  });
+}
+
 describe('Paymos canonical product constants', () => {
   it('exposes 4 stablecoins, 1 gold-backed asset (XAUT), 13 deposit networks, and 11 withdrawal networks', () => {
     expect(PAYMOS_STABLECOINS).toEqual(['USDT', 'USDC', 'USD1', 'DAI']);
@@ -467,7 +506,7 @@ describe('PaymosClient API methods, validation, errors, and retries', () => {
     expect(capturedHeaders[0]!.get('Authorization')).toMatch(
       /^HMAC-SHA256 pk_test_key:/,
     );
-    expect(capturedHeaders[0]!.get('User-Agent')).toBe('paymos-fastify/1.0.0');
+    expect(capturedHeaders[0]!.get('User-Agent')).toBe('paymos-fastify/1.0.1');
 
     // Crypto-priced invoice (XAUT gold-backed or USDT stablecoin) keeps network when supplied
     await client.createInvoice({
@@ -840,7 +879,7 @@ describe('Fastify 5 plugin integration tests (fastify.inject)', () => {
     });
     await app.ready();
 
-    // Tampered payload -> 401
+    // Tampered payload -> 401 RFC 9457 ProblemDetails
     const resTampered = await app.inject({
       method: 'POST',
       url: '/webhooks/paymos',
@@ -850,9 +889,14 @@ describe('Fastify 5 plugin integration tests (fastify.inject)', () => {
       },
       payload: contractRawBody.replace('inv_123', 'inv_999'),
     });
-    expect(resTampered.statusCode).toBe(401);
+    expectProblemDetails(resTampered, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_signature',
+      detail: 'Webhook signature verification failed.',
+    });
 
-    // Expired timestamp -> 401
+    // Expired timestamp -> 401 RFC 9457 ProblemDetails
     currentTime = 1700000500;
     const resExpired = await app.inject({
       method: 'POST',
@@ -863,10 +907,15 @@ describe('Fastify 5 plugin integration tests (fastify.inject)', () => {
       },
       payload: contractRawBody,
     });
-    expect(resExpired.statusCode).toBe(401);
+    expectProblemDetails(resExpired, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'timestamp_out_of_range',
+      detail: 'Webhook timestamp is outside the allowed replay window.',
+    });
     currentTime = 1700000000;
 
-    // Duplicate t= -> 401
+    // Duplicate t= -> 401 RFC 9457 ProblemDetails
     const resDupT = await app.inject({
       method: 'POST',
       url: '/webhooks/paymos',
@@ -876,18 +925,28 @@ describe('Fastify 5 plugin integration tests (fastify.inject)', () => {
       },
       payload: contractRawBody,
     });
-    expect(resDupT.statusCode).toBe(401);
+    expectProblemDetails(resDupT, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_header',
+      detail: 'X-Webhook-Signature header is missing or malformed.',
+    });
 
-    // Missing signature header -> 401
+    // Missing signature header -> 401 RFC 9457 ProblemDetails
     const resMissingHeader = await app.inject({
       method: 'POST',
       url: '/webhooks/paymos',
       headers: { 'content-type': 'application/json' },
       payload: contractRawBody,
     });
-    expect(resMissingHeader.statusCode).toBe(401);
+    expectProblemDetails(resMissingHeader, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_header',
+      detail: 'X-Webhook-Signature header is missing or malformed.',
+    });
 
-    // Missing / empty webhook secret -> fail-closed 401
+    // Missing / empty webhook secret -> fail-closed 401 masked as invalid_signature (no config leak)
     const resMissingSecret = await app.inject({
       method: 'POST',
       url: '/webhooks/no-secret',
@@ -897,13 +956,35 @@ describe('Fastify 5 plugin integration tests (fastify.inject)', () => {
       },
       payload: contractRawBody,
     });
-    expect(resMissingSecret.statusCode).toBe(401);
+    expectProblemDetails(resMissingSecret, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_signature',
+      detail: 'Webhook signature verification failed.',
+    });
+    expect(resMissingSecret.body).not.toContain('missing_secret');
+    expect(resMissingSecret.body).not.toContain('not configured');
+    expect(resMissingSecret.json()).toEqual(resTampered.json());
+
+    // Missing secret + missing header matches configured-secret missing header (no probe oracle)
+    const resMissingSecretNoHeader = await app.inject({
+      method: 'POST',
+      url: '/webhooks/no-secret',
+      headers: { 'content-type': 'application/json' },
+      payload: contractRawBody,
+    });
+    expectProblemDetails(resMissingSecretNoHeader, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_header',
+      detail: 'X-Webhook-Signature header is missing or malformed.',
+    });
 
     expect(onEvent).not.toHaveBeenCalled();
     await app.close();
   });
 
-  it('returns 400 on signed invalid JSON, signed JSON array, and signed JSON null', async () => {
+  it('returns 400 RFC 9457 ProblemDetails on signed invalid JSON, signed JSON array, signed JSON null, and signed empty body', async () => {
     const onEvent = vi.fn();
     const app = Fastify();
     await app.register(paymosWebhookPlugin, {
@@ -914,7 +995,7 @@ describe('Fastify 5 plugin integration tests (fastify.inject)', () => {
     });
     await app.ready();
 
-    for (const rawPayload of ['{invalid json', '[1,2]', 'null']) {
+    for (const rawPayload of ['', '{invalid json', '[1,2]', 'null']) {
       const header = signWebhookForTest(rawPayload, webhookSecret, 1700000000);
       const res = await app.inject({
         method: 'POST',
@@ -925,7 +1006,16 @@ describe('Fastify 5 plugin integration tests (fastify.inject)', () => {
         },
         payload: rawPayload,
       });
-      expect(res.statusCode, `payload: ${rawPayload}`).toBe(400);
+      expectProblemDetails(
+        res,
+        {
+          status: 400,
+          title: 'Bad Request',
+          code: 'invalid_payload',
+          detail: 'Webhook payload must be a valid JSON object.',
+        },
+        `payload: ${rawPayload}`,
+      );
     }
 
     expect(onEvent).not.toHaveBeenCalled();
@@ -1278,17 +1368,23 @@ describe('Hostile audit security regressions', () => {
     app.post('/notes', async (req) => ({ body: req.body }));
     await app.ready();
 
-    // 1. Signed text/plain -> 415 Unsupported Media Type (never accepted)
+    // 1. Signed text/plain -> 415 Unsupported Media Type RFC 9457 ProblemDetails (never accepted or echoed)
     const resTextPlain = await app.inject({
       method: 'POST',
       url: '/webhooks/paymos',
       headers: {
-        'content-type': 'text/plain',
+        'content-type': 'text/plain; canary=DO_NOT_REFLECT',
         'x-webhook-signature': contractSingleHeader,
       },
       payload: contractRawBody,
     });
-    expect(resTextPlain.statusCode).toBe(415);
+    expectProblemDetails(resTextPlain, {
+      status: 415,
+      title: 'Unsupported Media Type',
+      code: 'unsupported_media_type',
+      detail: 'Webhook requests must use Content-Type: application/json.',
+    });
+    expect(resTextPlain.body).not.toContain('DO_NOT_REFLECT');
 
     // Sibling text/plain route still works!
     const siblingText = await app.inject({
@@ -1300,7 +1396,7 @@ describe('Hostile audit security regressions', () => {
     expect(siblingText.statusCode).toBe(200);
     expect(siblingText.json()).toEqual({ body: 'hello sibling' });
 
-    // 2. Oversized signed JSON payload exceeding bodyLimit -> 413
+    // 2. Oversized signed JSON payload exceeding bodyLimit -> 413 RFC 9457 ProblemDetails
     const bigPayload = JSON.stringify({
       event_id: 'evt_big',
       event_type: 'invoice.paid',
@@ -1318,16 +1414,41 @@ describe('Hostile audit security regressions', () => {
       },
       payload: bigPayload,
     });
-    expect(resTooLarge.statusCode).toBe(413);
+    expectProblemDetails(resTooLarge, {
+      status: 413,
+      title: 'Payload Too Large',
+      code: 'payload_too_large',
+      detail: 'Webhook request body exceeds the maximum allowed size.',
+    });
 
-    // 3. Missing Content-Type + no auth -> fail-closed 401 (not 400!)
+    // 3. Missing Content-Type + no auth -> fail-closed 401 RFC 9457 ProblemDetails (not 400!)
     const resMissingCtNoAuth = await app.inject({
       method: 'POST',
       url: '/webhooks/paymos',
     });
-    expect(resMissingCtNoAuth.statusCode).toBe(401);
+    expectProblemDetails(resMissingCtNoAuth, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_header',
+      detail: 'X-Webhook-Signature header is missing or malformed.',
+    });
 
-    // 4. Wrong header name x-paymos-signature is never accepted -> 401
+    // 3b. Missing Content-Type + empty body + valid-format signature -> 400 RFC 9457 ProblemDetails
+    const resMissingCtSigned = await app.inject({
+      method: 'POST',
+      url: '/webhooks/paymos',
+      headers: {
+        'x-webhook-signature': contractSingleHeader,
+      },
+    });
+    expectProblemDetails(resMissingCtSigned, {
+      status: 400,
+      title: 'Bad Request',
+      code: 'invalid_payload',
+      detail: 'Webhook request body must be sent as application/json.',
+    });
+
+    // 4. Wrong header name x-paymos-signature is never accepted -> 401 RFC 9457 ProblemDetails
     const wrongHeaderName = 'x-paymos-signature'; // never accepted
     const resWrongHeader = await app.inject({
       method: 'POST',
@@ -1338,9 +1459,14 @@ describe('Hostile audit security regressions', () => {
       },
       payload: contractRawBody,
     });
-    expect(resWrongHeader.statusCode).toBe(401);
+    expectProblemDetails(resWrongHeader, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_header',
+      detail: 'X-Webhook-Signature header is missing or malformed.',
+    });
 
-    // 5. Duplicate X-Webhook-Signature header array -> 401
+    // 5. Duplicate X-Webhook-Signature header array -> 401 RFC 9457 ProblemDetails
     const resDupHeaderArray = await app.inject({
       method: 'POST',
       url: '/webhooks/paymos',
@@ -1350,9 +1476,14 @@ describe('Hostile audit security regressions', () => {
       },
       payload: contractRawBody,
     });
-    expect(resDupHeaderArray.statusCode).toBe(401);
+    expectProblemDetails(resDupHeaderArray, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_header',
+      detail: 'X-Webhook-Signature header is missing or malformed.',
+    });
 
-    // 6. Leading-zero t=, malformed duplicate t=, and unknown empty segment -> 401
+    // 6. Leading-zero t=, malformed duplicate t=, and unknown empty segment -> 401 RFC 9457 ProblemDetails
     for (const badSigHeader of [
       `t=01700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b`,
       `t=bad,${contractSingleHeader}`,
@@ -1367,7 +1498,16 @@ describe('Hostile audit security regressions', () => {
         },
         payload: contractRawBody,
       });
-      expect(res.statusCode, `bad header: ${badSigHeader}`).toBe(401);
+      expectProblemDetails(
+        res,
+        {
+          status: 401,
+          title: 'Unauthorized',
+          code: 'invalid_header',
+          detail: 'X-Webhook-Signature header is missing or malformed.',
+        },
+        `bad header: ${badSigHeader}`,
+      );
     }
 
     expect(onEvent).not.toHaveBeenCalled();
@@ -1405,6 +1545,30 @@ describe('Hostile audit security regressions', () => {
       },
     });
 
+    await app.register(paymosWebhookPlugin, {
+      path: '/webhooks/bad-clock',
+      webhookSecret,
+      nowSeconds: () => Number.NaN,
+      onEvent: async () => ({ ok: true }),
+    });
+
+    await app.register(paymosWebhookPlugin, {
+      path: '/webhooks/throwing-clock',
+      webhookSecret,
+      nowSeconds: () => {
+        throw new Error('INTERNAL_CLOCK_SECRET_LEAK_777');
+      },
+      onEvent: async () => ({ ok: true }),
+    });
+
+    // Sibling route error handler remains completely isolated from paymosWebhookPlugin
+    app.setErrorHandler((_err, _req, reply) => {
+      return reply.code(418).send({ customSiblingHandler: true });
+    });
+    app.get('/sibling-err', async () => {
+      throw new Error('sibling boom');
+    });
+
     await app.ready();
 
     const res202Return = await app.inject({
@@ -1440,13 +1604,59 @@ describe('Hostile audit security regressions', () => {
       },
       payload: contractRawBody,
     });
-    expect(resThrows.statusCode).toBe(500);
+    expectProblemDetails(resThrows, {
+      status: 500,
+      title: 'Internal Server Error',
+      code: 'webhook_handler_error',
+      detail: 'Webhook handler failed.',
+    });
     expect(resThrows.body).not.toContain('INTERNAL_DB_SECRET_LEAK_TOKEN_999');
     expect(resThrows.body).not.toContain(webhookSecret);
-    expect(resThrows.json()).toEqual({
-      error: 'webhook_handler_error',
-      message: 'Webhook handler failed.',
+
+    // Invalid runtime clock (triggers invalid_options) -> masked as invalid_signature on 401
+    const resBadClock = await app.inject({
+      method: 'POST',
+      url: '/webhooks/bad-clock',
+      headers: {
+        'content-type': 'application/json',
+        'x-webhook-signature': contractSingleHeader,
+      },
+      payload: contractRawBody,
     });
+    expectProblemDetails(resBadClock, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_signature',
+      detail: 'Webhook signature verification failed.',
+    });
+    expect(resBadClock.body).not.toContain('invalid_options');
+    expect(resBadClock.body).not.toContain('nowSeconds');
+
+    // Throwing runtime clock -> masked as invalid_signature on 401 without leaking error.message
+    const resThrowingClock = await app.inject({
+      method: 'POST',
+      url: '/webhooks/throwing-clock',
+      headers: {
+        'content-type': 'application/json',
+        'x-webhook-signature': contractSingleHeader,
+      },
+      payload: contractRawBody,
+    });
+    expectProblemDetails(resThrowingClock, {
+      status: 401,
+      title: 'Unauthorized',
+      code: 'invalid_signature',
+      detail: 'Webhook signature verification failed.',
+    });
+    expect(resThrowingClock.body).not.toContain('INTERNAL_CLOCK_SECRET_LEAK_777');
+
+    // Sibling route keeps its own error handler unaffected by webhook plugin encapsulation
+    const resSiblingErr = await app.inject({
+      method: 'GET',
+      url: '/sibling-err',
+    });
+    expect(resSiblingErr.statusCode).toBe(418);
+    expect(resSiblingErr.json()).toEqual({ customSiblingHandler: true });
 
     await app.close();
   });

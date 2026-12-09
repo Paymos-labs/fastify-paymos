@@ -1,6 +1,6 @@
 {
   "name": "@paymos/fastify",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Official Fastify 5 plugin for Paymos custodial crypto payment processing — HMAC-SHA256 API client and encapsulated raw-body webhook verification for USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks.",
   "keywords": [
     "fastify",

@@ -100,6 +100,7 @@ await app.register(paymosWebhookPlugin, {
 - Enforces a replay window (`toleranceSeconds`, default `300`, bounded `0..86400`).
 - Fails closed with HTTP `401` on missing/empty secret, missing/malformed header, duplicate `t=`, expired timestamp, or signature mismatch.
 - Returns HTTP `400` on invalid JSON or non-object JSON payloads (`null`, arrays, or primitives).
+- Returns all webhook error responses as RFC 9457 `application/problem+json` Problem Details (`{ type, title, status, detail, code }`) with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`, masking internal configuration errors and handler exceptions so secrets or stack details never leak.
 
 You can also verify raw payloads manually using the `fastify.verifyPaymosWebhook(rawBody, signatureHeader, options?)` decorator or the standalone `verifyWebhookSignature` / `constructWebhookEvent` exports.
 
