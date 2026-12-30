@@ -27,6 +27,104 @@ const kPaymosWebhookDefaults = Symbol.for('@paymos/fastify.webhookDefaults');
 const DEFAULT_WEBHOOK_PATH = '/webhooks/paymos';
 const DEFAULT_WEBHOOK_BODY_LIMIT = 1_048_576; // 1 MiB
 
+type PaymosEnvironment = 'live' | 'test';
+
+function classifyCredentialEnvironment(value: unknown): PaymosEnvironment | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (/^(?:pk|rk|sk|whsec)_live_/i.test(trimmed)) {
+    return 'live';
+  }
+  if (/^(?:pk|rk|sk|whsec)_test_/i.test(trimmed)) {
+    return 'test';
+  }
+  return null;
+}
+
+function parseExplicitEnvironment(
+  rawValue: unknown,
+): { present: boolean; value: PaymosEnvironment | null } {
+  if (rawValue === undefined || rawValue === null) {
+    return { present: false, value: null };
+  }
+  if (typeof rawValue !== 'string') {
+    return { present: true, value: null };
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === '') {
+    return { present: false, value: null };
+  }
+  if (normalized === 'live' || normalized === 'production' || normalized === 'prod') {
+    return { present: true, value: 'live' };
+  }
+  if (normalized === 'test' || normalized === 'sandbox') {
+    return { present: true, value: 'test' };
+  }
+  return { present: true, value: null };
+}
+
+function resolveConsistentEnvironment(
+  sources: {
+    environment?: unknown;
+    apiKey?: unknown;
+    apiSecret?: unknown;
+    inheritedEnvironment?: PaymosEnvironment | null;
+    webhookSecret?: unknown;
+  },
+  contextLabel: string,
+): { configuredEnvironment: PaymosEnvironment | null; expectedEnvironment: PaymosEnvironment | null } {
+  const parsedEnv = parseExplicitEnvironment(sources.environment);
+  if (parsedEnv.present && parsedEnv.value === null) {
+    throw new PaymosConfigurationError(
+      `${contextLabel} environment must be "production"/"live" or "sandbox"/"test".`,
+    );
+  }
+
+  const configuredCandidates: PaymosEnvironment[] = [];
+  if (parsedEnv.value !== null) {
+    configuredCandidates.push(parsedEnv.value);
+  }
+  const apiKeyEnv = classifyCredentialEnvironment(sources.apiKey);
+  if (apiKeyEnv !== null) {
+    configuredCandidates.push(apiKeyEnv);
+  }
+  const apiSecretEnv = classifyCredentialEnvironment(sources.apiSecret);
+  if (apiSecretEnv !== null) {
+    configuredCandidates.push(apiSecretEnv);
+  }
+  if (sources.inheritedEnvironment) {
+    configuredCandidates.push(sources.inheritedEnvironment);
+  }
+
+  let configuredEnvironment: PaymosEnvironment | null = null;
+  for (const candidate of configuredCandidates) {
+    if (configuredEnvironment !== null && configuredEnvironment !== candidate) {
+      throw new PaymosConfigurationError(
+        `${contextLabel} credentials and environment settings belong to different Paymos environments (live vs test).`,
+      );
+    }
+    configuredEnvironment = candidate;
+  }
+
+  const secretEnv = classifyCredentialEnvironment(sources.webhookSecret);
+  if (
+    configuredEnvironment !== null &&
+    secretEnv !== null &&
+    configuredEnvironment !== secretEnv
+  ) {
+    throw new PaymosConfigurationError(
+      `${contextLabel} webhookSecret prefix (whsec_${secretEnv}_*) conflicts with the configured Paymos ${configuredEnvironment} environment.`,
+    );
+  }
+
+  return {
+    configuredEnvironment,
+    expectedEnvironment: configuredEnvironment ?? secretEnv,
+  };
+}
+
 const HTTP_TITLES = {
   400: 'Bad Request',
   401: 'Unauthorized',
@@ -105,11 +203,14 @@ function sendProblem(
 interface InternalWebhookDefaults {
   webhookSecret?: string;
   toleranceSeconds: number;
+  environment?: PaymosEnvironment | null;
 }
 
 export interface VerifyPaymosWebhookOptions extends VerifyWebhookOptions {
   /** Override the webhook signing secret configured on the plugin instance. */
   secret?: string;
+  /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
+  environment?: string;
 }
 
 export type PaymosWebhookEventHandler<TData = Record<string, unknown>> = (
@@ -126,6 +227,10 @@ export interface PaymosWebhookPluginOptions<TData = Record<string, unknown>> {
    * If omitted and not inherited from `@paymos/fastify`, incoming requests fail closed with HTTP `401`.
    */
   webhookSecret?: string;
+  /** Optional Paymos API key (`pk_live_*`/`pk_test_*`/`rk_live_*`/`rk_test_*`) for webhook environment parity checks. */
+  apiKey?: string;
+  /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
+  environment?: string;
   /** Allowed clock skew / replay window in seconds (`0..86400`). Defaults to `300`. */
   toleranceSeconds?: number;
   /** Optional clock returning Unix seconds. Useful for deterministic tests. */
@@ -141,6 +246,8 @@ export interface PaymosFastifyOptions {
   apiKey?: string;
   /** Paymos API secret used for canonical HMAC-SHA256 request signing. */
   apiSecret?: string;
+  /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
+  environment?: string;
   /** Paymos API base URL. Defaults to `"https://api.paymos.io"` for both Sandbox and Production. */
   baseUrl?: string;
   /** Per-attempt HTTP timeout in milliseconds. Defaults to `30000`. */
@@ -241,6 +348,16 @@ export const paymosWebhookPlugin: FastifyPluginAsync<PaymosWebhookPluginOptions>
       `paymosWebhookPlugin toleranceSeconds must be an integer between ${MIN_WEBHOOK_TOLERANCE_SECONDS} and ${MAX_WEBHOOK_TOLERANCE_SECONDS}.`,
     );
   }
+
+  const { expectedEnvironment } = resolveConsistentEnvironment(
+    {
+      environment: options.environment,
+      apiKey: options.apiKey,
+      inheritedEnvironment: inheritedDefaults?.environment ?? null,
+      webhookSecret: resolvedSecret,
+    },
+    'paymosWebhookPlugin',
+  );
 
   // Replace application/json and remove text/plain ONLY inside this encapsulated scope
   // so raw bytes reach the webhook route untouched without affecting sibling routes.
@@ -395,6 +512,29 @@ export const paymosWebhookPlugin: FastifyPluginAsync<PaymosWebhookPluginOptions>
         );
       }
 
+      if (expectedEnvironment !== null) {
+        const eventData =
+          event.data !== null &&
+          typeof event.data === 'object' &&
+          !Array.isArray(event.data)
+            ? (event.data as Record<string, unknown>)
+            : null;
+        const expectedIsTest = expectedEnvironment === 'test';
+        if (
+          !eventData ||
+          !Object.prototype.hasOwnProperty.call(eventData, 'is_test') ||
+          typeof eventData.is_test !== 'boolean' ||
+          eventData.is_test !== expectedIsTest
+        ) {
+          return sendProblem(
+            reply,
+            403,
+            'environment_mismatch',
+            'Webhook event environment (data.is_test) does not match the configured Paymos environment.',
+          );
+        }
+      }
+
       let result: unknown;
       try {
         result = await options.onEvent(event, request, reply);
@@ -462,6 +602,16 @@ const paymosFastifyImpl: FastifyPluginAsync<PaymosFastifyOptions> = async (
     );
   }
 
+  const { configuredEnvironment } = resolveConsistentEnvironment(
+    {
+      environment: options.environment,
+      apiKey: options.apiKey,
+      apiSecret: options.apiSecret,
+      webhookSecret: options.webhookSecret,
+    },
+    '@paymos/fastify',
+  );
+
   if (hasApiKey && hasApiSecret) {
     const client = new PaymosClient({
       apiKey: options.apiKey!,
@@ -479,6 +629,7 @@ const paymosFastifyImpl: FastifyPluginAsync<PaymosFastifyOptions> = async (
   fastify.decorate(kPaymosWebhookDefaults, {
     webhookSecret: options.webhookSecret,
     toleranceSeconds: defaultToleranceSeconds,
+    environment: configuredEnvironment,
   });
 
   fastify.decorate(
@@ -497,6 +648,19 @@ const paymosFastifyImpl: FastifyPluginAsync<PaymosFastifyOptions> = async (
         : options.webhookSecret;
       const toleranceSeconds =
         verifyOptions.toleranceSeconds ?? defaultToleranceSeconds;
+
+      try {
+        resolveConsistentEnvironment(
+          {
+            environment: verifyOptions.environment,
+            inheritedEnvironment: configuredEnvironment,
+            webhookSecret: secret,
+          },
+          'verifyPaymosWebhook',
+        );
+      } catch {
+        return false;
+      }
 
       return verifyWebhookSignature(rawBody, signatureHeader, secret, {
         toleranceSeconds,

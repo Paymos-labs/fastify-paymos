@@ -669,6 +669,16 @@ function requireNonEmptyString(value: unknown, fieldName: string): string {
   return value.trim();
 }
 
+function requireResourceId(value: unknown, fieldName: string): string {
+  const trimmed = requireNonEmptyString(value, fieldName);
+  if (trimmed === '.' || trimmed === '..') {
+    throw new PaymosConfigurationError(
+      `${fieldName} must not be a "." or ".." dot-segment.`,
+    );
+  }
+  return trimmed;
+}
+
 function defaultSleep(ms: number): Promise<void> {
   return ms <= 0
     ? Promise.resolve()
@@ -820,10 +830,11 @@ export class PaymosClient {
       typeof options.path !== 'string' ||
       !options.path.startsWith('/') ||
       options.path.startsWith('//') ||
+      /(?:^|\/)\.\.?(?:\/|$)/.test(options.path) ||
       /[?#\\\u0000-\u001f\u007f\s]/.test(options.path)
     ) {
       throw new PaymosConfigurationError(
-        'Request path must start with a single "/" and cannot contain whitespace, control characters, backslashes, "?", or "#".',
+        'Request path must start with a single "/" and cannot contain dot-segments, whitespace, control characters, backslashes, "?", or "#".',
       );
     }
 
@@ -866,12 +877,23 @@ export class PaymosClient {
           method,
           headers,
           signal: controller.signal,
+          redirect: 'manual',
         };
         if (bodyString !== '') {
           init.body = bodyString;
         }
 
         const response = await this.fetchImpl(url, init);
+
+        if (
+          response.type === 'opaqueredirect' ||
+          (response.status >= 300 && response.status < 400)
+        ) {
+          await response.body?.cancel().catch(() => {});
+          throw new PaymosError(
+            `Paymos API returned unexpected HTTP redirect (${response.status || 'opaque'}); redirects are disabled.`,
+          );
+        }
 
         if (shouldRetryStatus(method, response.status) && attempt < maxRetries) {
           const retryAfter = parseRetryAfterMs(
@@ -1062,7 +1084,7 @@ export class PaymosClient {
    * Fetches a single Paymos invoice by ID (`GET /v1/invoices/{id}`).
    */
   async getInvoice(invoiceId: string): Promise<PaymosInvoice> {
-    const id = requireNonEmptyString(invoiceId, 'invoice_id');
+    const id = requireResourceId(invoiceId, 'invoice_id');
     return this.request<PaymosInvoice>({
       method: 'GET',
       path: `/v1/invoices/${encodePathSegment(id)}`,
@@ -1074,7 +1096,7 @@ export class PaymosClient {
    * Requires a non-empty `reason` between 1 and 500 UTF-16 code units.
    */
   async cancelInvoice(invoiceId: string, reason: string): Promise<PaymosInvoice> {
-    const id = requireNonEmptyString(invoiceId, 'invoice_id');
+    const id = requireResourceId(invoiceId, 'invoice_id');
     if (
       typeof reason !== 'string' ||
       reason.trim().length === 0 ||

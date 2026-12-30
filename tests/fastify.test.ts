@@ -6,6 +6,7 @@ import paymosFastify, {
   buildCanonicalQuery,
   buildStringToSign,
   constructWebhookEvent,
+  encodePathSegment,
   isValidBaseUrl,
   parseWebhookPayload,
   PAYMOS_ACCEPTED_ASSETS,
@@ -17,6 +18,7 @@ import paymosFastify, {
   PaymosApiError,
   PaymosClient,
   PaymosConfigurationError,
+  PaymosError,
   PaymosWebhookPayloadError,
   PaymosWebhookSignatureError,
   paymosFastify as namedPaymosFastify,
@@ -759,6 +761,89 @@ describe('PaymosClient API methods, validation, errors, and retries', () => {
     expect(cancelled.status).toBe('cancelled');
     expect(post429Attempts).toBe(2);
   });
+
+  it('sets redirect:"manual" and fails closed on 3xx and opaqueredirect without retrying or reading body (R9-A4-04)', async () => {
+    for (const status of [301, 302, 307, 308]) {
+      let attempts = 0;
+      let bodyRead = false;
+      const client = new PaymosClient({
+        apiKey: 'pk_test_key',
+        apiSecret: 'sk_test_secret',
+        retry: { maxRetries: 2, baseDelayMs: 1 },
+        sleep: async () => {},
+        fetch: async (_input, init) => {
+          attempts += 1;
+          expect(init?.redirect).toBe('manual');
+          return {
+            type: 'basic',
+            status,
+            ok: false,
+            headers: new Headers({ location: 'https://evil.example/steal' }),
+            body: { cancel: async () => {} },
+            text: async () => {
+              bodyRead = true;
+              return '';
+            },
+          } as unknown as Response;
+        },
+      });
+      await expect(client.getInvoice('inv_redir')).rejects.toThrow(PaymosError);
+      expect(attempts).toBe(1);
+      expect(bodyRead).toBe(false);
+    }
+
+    let opaqueAttempts = 0;
+    let opaqueBodyRead = false;
+    const opaqueClient = new PaymosClient({
+      apiKey: 'pk_test_key',
+      apiSecret: 'sk_test_secret',
+      retry: { maxRetries: 2, baseDelayMs: 1 },
+      sleep: async () => {},
+      fetch: async (_input, init) => {
+        opaqueAttempts += 1;
+        expect(init?.redirect).toBe('manual');
+        return {
+          type: 'opaqueredirect',
+          status: 0,
+          ok: false,
+          headers: new Headers(),
+          body: { cancel: async () => {} },
+          text: async () => {
+            opaqueBodyRead = true;
+            return '';
+          },
+        } as unknown as Response;
+      },
+    });
+    await expect(opaqueClient.getInvoice('inv_opaque')).rejects.toThrow(PaymosError);
+    expect(opaqueAttempts).toBe(1);
+    expect(opaqueBodyRead).toBe(false);
+  });
+
+  it('rejects "." and ".." dot-segments in resource IDs and paths while preserving encodePathSegment("a/b") === "a%2Fb" (R9-A4-05)', async () => {
+    expect(encodePathSegment('a/b')).toBe('a%2Fb');
+
+    const fetchMock = vi.fn();
+    const client = new PaymosClient({
+      apiKey: 'pk_test_key',
+      apiSecret: 'sk_test_secret',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    for (const dotId of ['.', '..', ' . ', ' .. ']) {
+      await expect(client.getInvoice(dotId)).rejects.toThrow(PaymosConfigurationError);
+      await expect(client.cancelInvoice(dotId, 'reason')).rejects.toThrow(
+        PaymosConfigurationError,
+      );
+    }
+    await expect(client.request({ method: 'GET', path: '/v1/invoices/..' })).rejects.toThrow(
+      PaymosConfigurationError,
+    );
+    await expect(client.request({ method: 'GET', path: '/v1/./invoices' })).rejects.toThrow(
+      PaymosConfigurationError,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe('Fastify 5 plugin integration tests (fastify.inject)', () => {
@@ -818,14 +903,28 @@ describe('Fastify 5 plugin integration tests (fastify.inject)', () => {
     ).toBe(false);
 
     // 1. Valid single-v1 webhook -> 200
+    const sandboxRawBody = JSON.stringify({
+      event_id: 'evt_123',
+      event_type: 'invoice.paid',
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: 'inv_123', is_test: true },
+    });
+    const sandboxSingleHeader = signWebhookForTest(
+      sandboxRawBody,
+      webhookSecret,
+      1700000000,
+    );
+    const sandboxDualHeader = `t=1700000000,v1=${'f'.repeat(64)},${sandboxSingleHeader.slice('t=1700000000,'.length)}`;
+
     const resSingle = await app.inject({
       method: 'POST',
       url: '/webhooks/paymos',
       headers: {
         'content-type': 'application/json; charset=utf-8',
-        'x-webhook-signature': contractSingleHeader,
+        'x-webhook-signature': sandboxSingleHeader,
       },
-      payload: contractRawBody,
+      payload: sandboxRawBody,
     });
     expect(resSingle.statusCode).toBe(200);
     expect(resSingle.json()).toEqual({ ok: true, id: 'evt_123' });
@@ -836,13 +935,13 @@ describe('Fastify 5 plugin integration tests (fastify.inject)', () => {
       url: '/webhooks/paymos',
       headers: {
         'content-type': 'application/json',
-        'x-webhook-signature': contractDualHeader,
+        'x-webhook-signature': sandboxDualHeader,
       },
-      payload: contractRawBody,
+      payload: sandboxRawBody,
     });
     expect(resDual.statusCode).toBe(200);
     expect(receivedEvents).toHaveLength(2);
-    expect(receivedEvents[1]?.data).toEqual({ invoice_id: 'inv_123' });
+    expect(receivedEvents[1]?.data).toEqual({ invoice_id: 'inv_123', is_test: true });
 
     // 3. Sibling non-webhook JSON route MUST still receive parsed JSON object
     const siblingRes = await app.inject({
@@ -1571,14 +1670,27 @@ describe('Hostile audit security regressions', () => {
 
     await app.ready();
 
+    const sandboxRawBody = JSON.stringify({
+      event_id: 'evt_123',
+      event_type: 'invoice.paid',
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: 'inv_123', is_test: true },
+    });
+    const sandboxSingleHeader = signWebhookForTest(
+      sandboxRawBody,
+      webhookSecret,
+      1700000000,
+    );
+
     const res202Return = await app.inject({
       method: 'POST',
       url: '/webhooks/accepted-return',
       headers: {
         'content-type': 'application/json',
-        'x-webhook-signature': contractSingleHeader,
+        'x-webhook-signature': sandboxSingleHeader,
       },
-      payload: contractRawBody,
+      payload: sandboxRawBody,
     });
     expect(res202Return.statusCode).toBe(202);
     expect(res202Return.json()).toEqual({ queued: true, id: 'evt_123' });
@@ -1588,9 +1700,9 @@ describe('Hostile audit security regressions', () => {
       url: '/webhooks/accepted-reply',
       headers: {
         'content-type': 'application/json',
-        'x-webhook-signature': contractSingleHeader,
+        'x-webhook-signature': sandboxSingleHeader,
       },
-      payload: contractRawBody,
+      payload: sandboxRawBody,
     });
     expect(res202Reply.statusCode).toBe(202);
     expect(res202Reply.json()).toEqual({ sent: true, id: 'evt_123' });
@@ -1600,9 +1712,9 @@ describe('Hostile audit security regressions', () => {
       url: '/webhooks/throws',
       headers: {
         'content-type': 'application/json',
-        'x-webhook-signature': contractSingleHeader,
+        'x-webhook-signature': sandboxSingleHeader,
       },
-      payload: contractRawBody,
+      payload: sandboxRawBody,
     });
     expectProblemDetails(resThrows, {
       status: 500,
@@ -1657,6 +1769,148 @@ describe('Hostile audit security regressions', () => {
     });
     expect(resSiblingErr.statusCode).toBe(418);
     expect(resSiblingErr.json()).toEqual({ customSiblingHandler: true });
+
+    await app.close();
+  });
+
+  it('enforces whsec_live_/whsec_test_ parity and strict boolean data.is_test before onEvent (R10-A5-02)', async () => {
+    // 1. Static config mismatch rejects registration with PaymosConfigurationError
+    const mismatchLiveApp = Fastify();
+    await expect(
+      mismatchLiveApp.register(paymosFastify, {
+        apiKey: 'pk_live_key',
+        apiSecret: 'sk_live_secret',
+        webhookSecret: 'whsec_test_wrong',
+      }),
+    ).rejects.toThrow(PaymosConfigurationError);
+    await mismatchLiveApp.close();
+
+    const mismatchTestApp = Fastify();
+    await expect(
+      mismatchTestApp.register(paymosFastify, {
+        apiKey: 'pk_test_key',
+        apiSecret: 'sk_test_secret',
+        webhookSecret: 'whsec_live_wrong',
+      }),
+    ).rejects.toThrow(PaymosConfigurationError);
+    await mismatchTestApp.close();
+
+    const childMismatchApp = Fastify();
+    await childMismatchApp.register(paymosFastify, {
+      apiKey: 'pk_live_key',
+      apiSecret: 'sk_live_secret',
+    });
+    await expect(
+      childMismatchApp.register(paymosWebhookPlugin, {
+        webhookSecret: 'whsec_test_child',
+        onEvent: () => {},
+      }),
+    ).rejects.toThrow(PaymosConfigurationError);
+    await childMismatchApp.close();
+
+    // 2. Runtime strict boolean data.is_test parity on live & unprefixed-with-apiKey routes
+    const onEvent = vi.fn();
+    const liveSecret = 'whsec_live_fastify_1';
+    const genericSecret = 'whsec_generic_fastify_1';
+    const app = Fastify();
+    await app.register(paymosFastify, {
+      apiKey: 'pk_live_key',
+      apiSecret: 'sk_live_secret',
+      webhookSecret: liveSecret,
+      webhook: {
+        path: '/webhooks/live',
+        nowSeconds: () => 1700000000,
+        onEvent,
+      },
+    });
+    await app.register(paymosWebhookPlugin, {
+      path: '/webhooks/generic-live',
+      webhookSecret: genericSecret,
+      nowSeconds: () => 1700000000,
+      onEvent,
+    });
+    await app.ready();
+
+    // verifyPaymosWebhook fails closed when explicit override secret prefix conflicts with pk_live_
+    const testBody = JSON.stringify({
+      event_id: 'evt_env_1',
+      event_type: 'invoice.paid',
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: 'inv_1', is_test: true },
+    });
+    expect(
+      app.verifyPaymosWebhook(
+        testBody,
+        signWebhookForTest(testBody, 'whsec_test_other', 1700000000),
+        { secret: 'whsec_test_other', nowSeconds: 1700000000 },
+      ),
+    ).toBe(false);
+
+    // Sandbox event (is_test: true), missing is_test, and non-boolean is_test -> HTTP 403 environment_mismatch before onEvent
+    for (const badData of [
+      { invoice_id: 'inv_1', is_test: true },
+      { invoice_id: 'inv_1' },
+      { invoice_id: 'inv_1', is_test: 'false' },
+      { invoice_id: 'inv_1', is_test: 0 },
+      { invoice_id: 'inv_1', is_test: null },
+    ]) {
+      const body = JSON.stringify({
+        event_id: 'evt_bad_env',
+        event_type: 'invoice.paid',
+        version: 1,
+        occurred_at: 1700000000,
+        data: badData,
+      });
+      const res = await app.inject({
+        method: 'POST',
+        url: '/webhooks/live',
+        headers: {
+          'content-type': 'application/json',
+          'x-webhook-signature': signWebhookForTest(body, liveSecret, 1700000000),
+        },
+        payload: body,
+      });
+      expectProblemDetails(res, {
+        status: 403,
+        title: 'Forbidden',
+        code: 'environment_mismatch',
+        detail:
+          'Webhook event environment (data.is_test) does not match the configured Paymos environment.',
+      });
+    }
+    expect(onEvent).not.toHaveBeenCalled();
+
+    // Valid live event (is_test: false) on both prefixed & generic-unprefixed secret with inherited pk_live_ passes
+    const validLiveBody = JSON.stringify({
+      event_id: 'evt_live_ok',
+      event_type: 'invoice.paid',
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: 'inv_ok', is_test: false },
+    });
+    const okRes1 = await app.inject({
+      method: 'POST',
+      url: '/webhooks/live',
+      headers: {
+        'content-type': 'application/json',
+        'x-webhook-signature': signWebhookForTest(validLiveBody, liveSecret, 1700000000),
+      },
+      payload: validLiveBody,
+    });
+    expect(okRes1.statusCode).toBe(200);
+
+    const okRes2 = await app.inject({
+      method: 'POST',
+      url: '/webhooks/generic-live',
+      headers: {
+        'content-type': 'application/json',
+        'x-webhook-signature': signWebhookForTest(validLiveBody, genericSecret, 1700000000),
+      },
+      payload: validLiveBody,
+    });
+    expect(okRes2.statusCode).toBe(200);
+    expect(onEvent).toHaveBeenCalledTimes(2);
 
     await app.close();
   });
