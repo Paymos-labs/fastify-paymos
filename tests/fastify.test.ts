@@ -508,7 +508,7 @@ describe('PaymosClient API methods, validation, errors, and retries', () => {
     expect(capturedHeaders[0]!.get('Authorization')).toMatch(
       /^HMAC-SHA256 pk_test_key:/,
     );
-    expect(capturedHeaders[0]!.get('User-Agent')).toBe('paymos-fastify/1.0.1');
+    expect(capturedHeaders[0]!.get('User-Agent')).toMatch(/^paymos-fastify\/\d+\.\d+\.\d+$/);
 
     // Crypto-priced invoice (XAUT gold-backed or USDT stablecoin) keeps network when supplied
     await client.createInvoice({
